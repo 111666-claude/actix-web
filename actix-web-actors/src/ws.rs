@@ -55,12 +55,42 @@
 //! }
 //! ```
 //!
+//! # Message lifecycle and pipelines
+//!
+//! The default pipeline ([`Pipeline::Stateful`]) runs explicit handshake-negotiation,
+//! fragment-reassembly and close state machines:
+//!
+//! * A fragmented text/binary message is reassembled and delivered to the actor as a
+//!   single [`Message::Text`] / [`Message::Binary`] exactly once. Raw
+//!   [`Message::Continuation`] items are only emitted by the legacy pipeline.
+//! * [`Message::Ping`], [`Message::Pong`] and [`Message::Close`] frames may be
+//!   interleaved between fragments; they are delivered independently and never appended
+//!   to the reassembled content.
+//! * Close handling is idempotent: the session sends at most one close code. A close that
+//!   arrives before the final fragment abandons the partial message. Protocol violations
+//!   are mapped to their RFC 6455 codes (for example an oversized message →
+//!   [`CloseCode::Size`] `1009`), while an actor's own [`WebsocketContext::close`] uses
+//!   the actor-provided reason (typically [`CloseCode::Error`] `1011`); the two are no
+//!   longer collapsed into one result.
+//!
+//! The legacy frame-passthrough pipeline ([`Pipeline::Legacy`]) keeps the historical
+//! behavior, including individual continuation items and actor-owned close mapping. It is
+//! available per session via [`WsResponseBuilder::legacy`] /
+//! [`WsResponseBuilder::pipeline`], and process-wide at runtime via
+//! [`set_default_pipeline`] (rollback without restart; the `ACTIX_WS_PIPELINE`
+//! environment variable sets the initial default). Handshake clients may advertise a
+//! pipeline generation with the `Sec-WebSocket-Pipeline` header; an unknown version
+//! degrades explicitly to the legacy pipeline. See the [`pipeline`] module for the full
+//! precedence and coexistence rules.
+//!
 
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     future::Future,
     io, mem,
     pin::Pin,
+    rc::Rc,
     task::{Context, Poll},
 };
 
@@ -72,7 +102,11 @@ use actix::{
     Actor, ActorContext, ActorState, Addr, AsyncContext, Handler, Message as ActixMessage,
     SpawnHandle,
 };
-use actix_http::ws::{hash_key, Codec};
+use actix_http::ws::{
+    hash_key,
+    session::{CloseGate, WsSession},
+    Codec,
+};
 pub use actix_http::ws::{CloseCode, CloseReason, Frame, HandshakeError, Message, ProtocolError};
 use actix_web::{
     error::{Error, PayloadError},
@@ -88,6 +122,49 @@ use futures_core::Stream;
 use pin_project_lite::pin_project;
 use tokio::sync::oneshot;
 use tokio_util::codec::{Decoder as _, Encoder as _};
+
+pub mod pipeline;
+
+pub use self::pipeline::{
+    apply_response_header, default_pipeline, negotiate, set_default_pipeline, ClientVersion,
+    DegradeReason, Negotiation, Pipeline,
+};
+
+/// Shared close state between the input stream and the output encoder of one session.
+///
+/// The actor bridge drives both halves inside one poll task (the response body future
+/// polls the actor context, which polls the input stream), so an `Rc<RefCell<_>>` is
+/// sufficient and keeps the state machine single-threaded with the rest of the bridge.
+#[derive(Clone, Debug, Default)]
+struct CloseHub(Rc<RefCell<CloseGate>>);
+
+impl CloseHub {
+    fn new() -> Self {
+        Self(Rc::new(RefCell::new(CloseGate::new())))
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut CloseGate) -> T) -> T {
+        f(&mut self.0.borrow_mut())
+    }
+}
+
+/// Per-session pipeline configuration resolved from the builder and negotiation.
+#[derive(Clone, Copy, Debug)]
+struct BridgeConfig {
+    pipeline: Pipeline,
+    /// Cumulative reassembly cap; defaults to the codec's per-frame limit.
+    max_message_size: usize,
+}
+
+impl BridgeConfig {
+    /// Configuration following the process-wide runtime default.
+    fn runtime(max_message_size: usize) -> Self {
+        Self {
+            pipeline: pipeline::default_pipeline(),
+            max_message_size,
+        }
+    }
+}
 
 /// Builder for Websocket session response.
 ///
@@ -150,6 +227,8 @@ where
     codec: Option<Codec>,
     protocols: Option<&'a [&'a str]>,
     frame_size: Option<usize>,
+    pipeline: Option<Pipeline>,
+    max_message_size: Option<usize>,
 }
 
 impl<'a, A, T> WsResponseBuilder<'a, A, T>
@@ -168,6 +247,8 @@ where
             codec: None,
             protocols: None,
             frame_size: None,
+            pipeline: None,
+            max_message_size: None,
         }
     }
 
@@ -189,6 +270,48 @@ where
     /// [`Codec`]'s max frame size will be overridden.
     pub fn codec(mut self, codec: Codec) -> Self {
         self.codec = Some(codec);
+        self
+    }
+
+    /// Select the WebSocket processing pipeline for this session.
+    ///
+    /// When unset, the choice follows the process-wide runtime policy
+    /// ([`default_pipeline`]), which starts on the stateful pipeline and can be rolled
+    /// back at runtime with [`set_default_pipeline`] without restarting. This explicit
+    /// choice has the highest precedence and bypasses client-marker negotiation.
+    ///
+    /// See [`Pipeline`] and the [`pipeline`] module docs for the migration and
+    /// coexistence semantics.
+    pub fn pipeline(mut self, pipeline: Pipeline) -> Self {
+        self.pipeline = Some(pipeline);
+        self
+    }
+
+    /// Force the upgraded stateful pipeline for this session.
+    ///
+    /// Fragmented messages are reassembled into one delivery, control frames stay
+    /// isolated, and close handling emits a single code with protocol-specific error
+    /// mapping. This is the new default behavior.
+    pub fn stateful(mut self) -> Self {
+        self.pipeline = Some(Pipeline::Stateful);
+        self
+    }
+
+    /// Force the legacy frame-passthrough pipeline for this session.
+    ///
+    /// Use this as a per-endpoint rollback while migrating: the old behavior (individual
+    /// `Message::Continuation` items and actor-owned close mapping) remains available.
+    pub fn legacy(mut self) -> Self {
+        self.pipeline = Some(Pipeline::Legacy);
+        self
+    }
+
+    /// Set the maximum cumulative size (in bytes) of a reassembled fragmented message.
+    ///
+    /// Defaults to the codec's max frame size (see [`Self::frame_size`]). Single,
+    /// unfragmented frames remain bounded by the codec's per-frame limit.
+    pub fn max_message_size(mut self, max_message_size: usize) -> Self {
+        self.max_message_size = Some(max_message_size);
         self
     }
 
@@ -216,30 +339,18 @@ where
         }
     }
 
-    /// Create a new Websocket context from an actor, request stream, and codec.
-    ///
-    /// Returns a pair, where the first item is an addr for the created actor, and the second item
-    /// is a stream intended to be set as part of the response
-    /// via [`HttpResponseBuilder::streaming()`].
-    fn create_with_codec_addr<S>(
-        actor: A,
-        stream: S,
-        codec: Codec,
-    ) -> (Addr<A>, impl Stream<Item = Result<Bytes, Error>>)
-    where
-        A: StreamHandler<Result<Message, ProtocolError>>,
-        S: Stream<Item = Result<Bytes, PayloadError>> + 'static,
-    {
-        let mb = Mailbox::default();
-        let mut ctx = WebsocketContext {
-            inner: ContextParts::new(mb.sender_producer()),
-            messages: VecDeque::new(),
-        };
-        ctx.add_stream(WsStream::new(stream, codec.clone()));
+    /// Resolve the per-session pipeline configuration after handshake negotiation.
+    fn resolve_config(&self, negotiation: &Negotiation) -> BridgeConfig {
+        let codec_limit = self
+            .codec
+            .as_ref()
+            .map(Codec::max_frame_size)
+            .unwrap_or_else(|| Codec::new().max_frame_size());
 
-        let addr = ctx.address();
-
-        (addr, WebsocketContextFut::new(ctx, actor, mb, codec))
+        BridgeConfig {
+            pipeline: negotiation.effective,
+            max_message_size: self.max_message_size.unwrap_or(codec_limit),
+        }
     }
 
     /// Perform WebSocket handshake and start actor.
@@ -256,16 +367,14 @@ where
         let mut res = self.handshake_resp()?;
         self.set_frame_size();
 
-        match self.codec {
-            Some(codec) => {
-                let out_stream = WebsocketContext::with_codec(self.actor, self.stream, codec);
-                Ok(res.streaming(out_stream))
-            }
-            None => {
-                let out_stream = WebsocketContext::create(self.actor, self.stream);
-                Ok(res.streaming(out_stream))
-            }
-        }
+        let negotiation = negotiate(self.req, self.pipeline);
+        apply_response_header(&mut res, &negotiation);
+        let config = self.resolve_config(&negotiation);
+
+        let codec = self.codec.unwrap_or_default();
+        let (_, out_stream) =
+            WebsocketContext::spawn_with_config(self.actor, self.stream, codec, config);
+        Ok(res.streaming(out_stream))
     }
 
     /// Perform WebSocket handshake and start actor.
@@ -282,18 +391,14 @@ where
         let mut res = self.handshake_resp()?;
         self.set_frame_size();
 
-        match self.codec {
-            Some(codec) => {
-                let (addr, out_stream) =
-                    Self::create_with_codec_addr(self.actor, self.stream, codec);
-                Ok((addr, res.streaming(out_stream)))
-            }
-            None => {
-                let (addr, out_stream) =
-                    WebsocketContext::create_with_addr(self.actor, self.stream);
-                Ok((addr, res.streaming(out_stream)))
-            }
-        }
+        let negotiation = negotiate(self.req, self.pipeline);
+        apply_response_header(&mut res, &negotiation);
+        let config = self.resolve_config(&negotiation);
+
+        let codec = self.codec.unwrap_or_default();
+        let (addr, out_stream) =
+            WebsocketContext::spawn_with_config(self.actor, self.stream, codec, config);
+        Ok((addr, res.streaming(out_stream)))
     }
 }
 
@@ -540,16 +645,9 @@ where
         A: StreamHandler<Result<Message, ProtocolError>>,
         S: Stream<Item = Result<Bytes, PayloadError>> + 'static,
     {
-        let mb = Mailbox::default();
-        let mut ctx = WebsocketContext {
-            inner: ContextParts::new(mb.sender_producer()),
-            messages: VecDeque::new(),
-        };
-        ctx.add_stream(WsStream::new(stream, Codec::new()));
-
-        let addr = ctx.address();
-
-        (addr, WebsocketContextFut::new(ctx, actor, mb, Codec::new()))
+        let codec = Codec::new();
+        let config = BridgeConfig::runtime(codec.max_frame_size());
+        Self::spawn_with_config(actor, stream, codec, config)
     }
 
     /// Create a new Websocket context from a request, an actor, and a codec
@@ -562,14 +660,9 @@ where
         A: StreamHandler<Result<Message, ProtocolError>>,
         S: Stream<Item = Result<Bytes, PayloadError>> + 'static,
     {
-        let mb = Mailbox::default();
-        let mut ctx = WebsocketContext {
-            inner: ContextParts::new(mb.sender_producer()),
-            messages: VecDeque::new(),
-        };
-        ctx.add_stream(WsStream::new(stream, codec.clone()));
-
-        WebsocketContextFut::new(ctx, actor, mb, codec)
+        let config = BridgeConfig::runtime(codec.max_frame_size());
+        let (_, stream) = Self::spawn_with_config(actor, stream, codec, config);
+        stream
     }
 
     /// Create a new Websocket context
@@ -584,11 +677,58 @@ where
             inner: ContextParts::new(mb.sender_producer()),
             messages: VecDeque::new(),
         };
-        ctx.add_stream(WsStream::new(stream, Codec::new()));
+
+        let codec = Codec::new();
+        let pipeline = pipeline::default_pipeline();
+        let hub = CloseHub::new();
+        ctx.add_stream(WsStream::new(
+            stream,
+            codec.clone(),
+            pipeline,
+            codec.max_frame_size(),
+            hub.clone(),
+        ));
 
         let act = f(&mut ctx);
 
-        WebsocketContextFut::new(ctx, act, mb, Codec::new())
+        WebsocketContextFut::new(ctx, act, mb, codec, pipeline, hub)
+    }
+
+    /// Build the actor context, register the input stream, and return the actor address
+    /// together with the output stream that drives the whole session.
+    ///
+    /// This is the single construction path used by both the public constructors and
+    /// [`WsResponseBuilder`]; the [`CloseHub`] is shared between the input stream and the
+    /// output encoder so close coordination is authoritative end-to-end.
+    fn spawn_with_config<S>(
+        actor: A,
+        stream: S,
+        codec: Codec,
+        config: BridgeConfig,
+    ) -> (Addr<A>, WebsocketContextFut<A>)
+    where
+        A: StreamHandler<Result<Message, ProtocolError>>,
+        S: Stream<Item = Result<Bytes, PayloadError>> + 'static,
+    {
+        let mb = Mailbox::default();
+        let mut ctx = WebsocketContext {
+            inner: ContextParts::new(mb.sender_producer()),
+            messages: VecDeque::new(),
+        };
+
+        let hub = CloseHub::new();
+        ctx.add_stream(WsStream::new(
+            stream,
+            codec.clone(),
+            config.pipeline,
+            config.max_message_size,
+            hub.clone(),
+        ));
+
+        let addr = ctx.address();
+
+        let out = WebsocketContextFut::new(ctx, actor, mb, codec, config.pipeline, hub);
+        (addr, out)
     }
 }
 
@@ -669,19 +809,133 @@ where
     encoder: Codec,
     buf: BytesMut,
     closed: bool,
+    pipeline: Pipeline,
+    hub: CloseHub,
+    /// A close frame was encoded by this output half; after the buffered bytes are
+    /// flushed the body stream terminates, completing the close handshake.
+    close_finished: bool,
 }
 
 impl<A> WebsocketContextFut<A>
 where
     A: Actor<Context = WebsocketContext<A>>,
 {
-    fn new(ctx: WebsocketContext<A>, act: A, mailbox: Mailbox<A>, codec: Codec) -> Self {
+    fn new(
+        ctx: WebsocketContext<A>,
+        act: A,
+        mailbox: Mailbox<A>,
+        codec: Codec,
+        pipeline: Pipeline,
+        hub: CloseHub,
+    ) -> Self {
         let fut = ContextFut::new(ctx, act, mailbox);
         WebsocketContextFut {
             fut,
             encoder: codec,
             buf: BytesMut::new(),
             closed: false,
+            pipeline,
+            hub,
+            close_finished: false,
+        }
+    }
+
+    /// Legacy output path: encode every queued message exactly as the pre-upgrade
+    /// bridge did, with no close deduplication or state-machine injection. This is the
+    /// rollback behavior.
+    fn poll_legacy(&mut self) -> Poll<Option<Result<Bytes, Error>>> {
+        // encode messages
+        while let Some(item) = self.fut.ctx().messages.pop_front() {
+            if let Some(msg) = item {
+                if let Err(err) = self.encoder.encode(msg, &mut self.buf) {
+                    return Poll::Ready(Some(Err(err.into())));
+                }
+            } else {
+                self.closed = true;
+                break;
+            }
+        }
+
+        if !self.buf.is_empty() {
+            Poll::Ready(Some(Ok(mem::take(&mut self.buf).freeze())))
+        } else if self.fut.alive() && !self.closed {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
+        }
+    }
+
+    /// Stateful output path: drain the actor queue through the single-close gate and
+    /// inject the system-decided close (peer echo / protocol mapping) when the actor did
+    /// not queue one.
+    fn poll_stateful(&mut self) -> Poll<Option<Result<Bytes, Error>>> {
+        let mut encoded_close = false;
+
+        while let Some(item) = self.fut.ctx().messages.pop_front() {
+            let Some(msg) = item else {
+                self.closed = true;
+                break;
+            };
+
+            if let Message::Close(reason) = msg {
+                // The gate returns the single authoritative reason to write. `None` means
+                // a close was already emitted: suppress duplicate close requests.
+                let decision = self.hub.with(|gate| gate.offer_actor_close(reason));
+                let Some(encoded_reason) = decision else {
+                    continue;
+                };
+
+                if let Err(err) = self
+                    .encoder
+                    .encode(Message::Close(encoded_reason), &mut self.buf)
+                {
+                    return Poll::Ready(Some(Err(err.into())));
+                }
+                self.hub.with(|gate| gate.mark_emitted());
+                encoded_close = true;
+                self.close_finished = true;
+            } else {
+                // Once the one close frame is decided, no further data frames may go out.
+                if self.hub.with(|gate| gate.is_emitted()) {
+                    continue;
+                }
+                if let Err(err) = self.encoder.encode(msg, &mut self.buf) {
+                    return Poll::Ready(Some(Err(err.into())));
+                }
+            }
+        }
+
+        // The input side may have recorded a peer close or a protocol failure before the
+        // actor ran (or the actor may simply ignore Close). Emit that one system close.
+        if !encoded_close {
+            if let Some(reason) = self.hub.with(|gate| gate.take_system_close()) {
+                if let Err(err) = self
+                    .encoder
+                    .encode(Message::Close(Some(reason)), &mut self.buf)
+                {
+                    return Poll::Ready(Some(Err(err.into())));
+                }
+                self.hub.with(|gate| gate.mark_emitted());
+                self.close_finished = true;
+            }
+        }
+
+        if !self.buf.is_empty() {
+            // Flush the encoded chunk; `mem::take` also releases the encode buffer's
+            // capacity after each write.
+            return Poll::Ready(Some(Ok(mem::take(&mut self.buf).freeze())));
+        }
+
+        if self.close_finished || self.hub.with(|gate| gate.is_emitted()) {
+            // The close chunk was returned on a previous poll and the buffer is now empty;
+            // end the response body so the upgraded connection closes after the close.
+            return Poll::Ready(None);
+        }
+
+        if self.fut.alive() && !self.closed {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
         }
     }
 }
@@ -699,22 +953,9 @@ where
             let _ = Pin::new(&mut this.fut).poll(cx);
         }
 
-        // encode messages
-        while let Some(item) = this.fut.ctx().messages.pop_front() {
-            if let Some(msg) = item {
-                this.encoder.encode(msg, &mut this.buf)?;
-            } else {
-                this.closed = true;
-                break;
-            }
-        }
-
-        if !this.buf.is_empty() {
-            Poll::Ready(Some(Ok(std::mem::take(&mut this.buf).freeze())))
-        } else if this.fut.alive() && !this.closed {
-            Poll::Pending
-        } else {
-            Poll::Ready(None)
+        match this.pipeline {
+            Pipeline::Legacy => this.poll_legacy(),
+            Pipeline::Stateful => this.poll_stateful(),
         }
     }
 }
@@ -738,6 +979,9 @@ pin_project! {
         decoder: Codec,
         buf: BytesMut,
         closed: bool,
+        pipeline: Pipeline,
+        session: WsSession,
+        hub: CloseHub,
     }
 }
 
@@ -745,12 +989,35 @@ impl<S> WsStream<S>
 where
     S: Stream<Item = Result<Bytes, PayloadError>>,
 {
-    fn new(stream: S, codec: Codec) -> Self {
+    fn new(
+        stream: S,
+        codec: Codec,
+        pipeline: Pipeline,
+        max_message_size: usize,
+        hub: CloseHub,
+    ) -> Self {
         Self {
             stream,
             decoder: codec,
             buf: BytesMut::new(),
             closed: false,
+            pipeline,
+            session: WsSession::new(max_message_size),
+            hub,
+        }
+    }
+
+    /// Map a decoded frame to the actor-facing message in the legacy pipeline.
+    fn map_legacy_frame(frm: Frame) -> Result<Message, ProtocolError> {
+        match frm {
+            Frame::Text(data) => ByteString::try_from(data)
+                .map(Message::Text)
+                .map_err(|err| ProtocolError::Io(io::Error::other(err))),
+            Frame::Binary(data) => Ok(Message::Binary(data)),
+            Frame::Ping(s) => Ok(Message::Ping(s)),
+            Frame::Pong(s) => Ok(Message::Pong(s)),
+            Frame::Close(reason) => Ok(Message::Close(reason)),
+            Frame::Continuation(item) => Ok(Message::Continuation(item)),
         }
     }
 }
@@ -776,33 +1043,85 @@ where
                     }
                     Poll::Pending => break,
                     Poll::Ready(Some(Err(err))) => {
-                        return Poll::Ready(Some(Err(ProtocolError::Io(io::Error::other(err)))));
+                        let protocol_err = ProtocolError::Io(io::Error::other(err));
+                        if *this.pipeline == Pipeline::Stateful {
+                            // Record the transport failure in the close gate and release
+                            // the decode/reassembly buffers; the output half emits at most
+                            // one close.
+                            this.session
+                                .note_error(&protocol_err, &mut this.hub.0.borrow_mut());
+                            this.decoder.reset_decoder_fragmentation();
+                            *this.buf = BytesMut::new();
+                        }
+                        return Poll::Ready(Some(Err(protocol_err)));
                     }
                 }
             }
         }
 
-        match this.decoder.decode(this.buf)? {
-            None => {
-                if *this.closed {
-                    Poll::Ready(None)
-                } else {
-                    Poll::Pending
+        match *this.pipeline {
+            Pipeline::Legacy => {
+                // Historical behavior: decode at most one frame per poll and pass every
+                // continuation item through to the actor unchanged.
+                match this.decoder.decode(this.buf) {
+                    Ok(None) => {
+                        if *this.closed {
+                            Poll::Ready(None)
+                        } else {
+                            Poll::Pending
+                        }
+                    }
+                    Ok(Some(frm)) => match Self::map_legacy_frame(frm) {
+                        Ok(msg) => Poll::Ready(Some(Ok(msg))),
+                        Err(err) => Poll::Ready(Some(Err(err))),
+                    },
+                    Err(err) => Poll::Ready(Some(Err(err))),
                 }
             }
-            Some(frm) => {
-                let msg = match frm {
-                    Frame::Text(data) => Message::Text(
-                        ByteString::try_from(data)
-                            .map_err(|err| ProtocolError::Io(io::Error::other(err)))?,
-                    ),
-                    Frame::Binary(data) => Message::Binary(data),
-                    Frame::Ping(s) => Message::Ping(s),
-                    Frame::Pong(s) => Message::Pong(s),
-                    Frame::Close(reason) => Message::Close(reason),
-                    Frame::Continuation(item) => Message::Continuation(item),
-                };
-                Poll::Ready(Some(Ok(msg)))
+            Pipeline::Stateful => {
+                // Drive the explicit reassembly/close state machine. Fragment frames are
+                // consumed internally until a complete message, control frame or close is
+                // ready to deliver.
+                loop {
+                    let frame = match this.decoder.decode(this.buf) {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => {
+                            return if *this.closed {
+                                Poll::Ready(None)
+                            } else {
+                                Poll::Pending
+                            };
+                        }
+                        Err(err) => {
+                            this.decoder.reset_decoder_fragmentation();
+                            this.session.note_error(&err, &mut this.hub.0.borrow_mut());
+                            // Release the codec decode buffer after a terminal failure.
+                            *this.buf = BytesMut::new();
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                    };
+
+                    match this
+                        .session
+                        .process_frame(frame, &mut this.hub.0.borrow_mut())
+                    {
+                        Ok(Some(msg)) => {
+                            if matches!(msg, Message::Close(_)) {
+                                // The close may have overtaken a fragment chain the codec
+                                // still tracked; clear that decoder state.
+                                this.decoder.reset_decoder_fragmentation();
+                            }
+                            return Poll::Ready(Some(Ok(msg)));
+                        }
+                        Ok(None) => continue,
+                        Err(err) => {
+                            this.decoder.reset_decoder_fragmentation();
+                            this.session.note_error(&err, &mut this.hub.0.borrow_mut());
+                            *this.buf = BytesMut::new();
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1068,6 +1387,107 @@ mod tests {
                 .finish()
                 .headers()
                 .get(&header::SEC_WEBSOCKET_PROTOCOL)
+        );
+    }
+
+    struct HeaderActor;
+
+    impl Actor for HeaderActor {
+        type Context = WebsocketContext<HeaderActor>;
+    }
+
+    impl StreamHandler<Result<Message, ProtocolError>> for HeaderActor {
+        fn handle(
+            &mut self,
+            _msg: Result<Message, ProtocolError>,
+            _ctx: &mut WebsocketContext<HeaderActor>,
+        ) {
+        }
+    }
+
+    fn header_request() -> HttpRequest {
+        TestRequest::default()
+            .insert_header((
+                header::UPGRADE,
+                header::HeaderValue::from_static("websocket"),
+            ))
+            .insert_header((
+                header::CONNECTION,
+                header::HeaderValue::from_static("upgrade"),
+            ))
+            .insert_header((
+                header::SEC_WEBSOCKET_VERSION,
+                header::HeaderValue::from_static("13"),
+            ))
+            .insert_header((
+                header::SEC_WEBSOCKET_KEY,
+                header::HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+            ))
+            .to_http_request()
+    }
+
+    #[test]
+    fn builder_advertises_selected_pipeline_in_handshake_response() {
+        let req = header_request();
+        let empty = futures_util::stream::empty::<Result<Bytes, PayloadError>>();
+
+        let resp = WsResponseBuilder::new(HeaderActor, &req, empty)
+            .stateful()
+            .start()
+            .unwrap();
+        assert_eq!(
+            resp.headers().get(pipeline::PIPELINE_HEADER),
+            Some(&header::HeaderValue::from_static("2"))
+        );
+
+        let req = header_request();
+        let empty = futures_util::stream::empty::<Result<Bytes, PayloadError>>();
+        let resp = WsResponseBuilder::new(HeaderActor, &req, empty)
+            .legacy()
+            .start()
+            .unwrap();
+        assert_eq!(
+            resp.headers().get(pipeline::PIPELINE_HEADER),
+            Some(&header::HeaderValue::from_static("1"))
+        );
+    }
+
+    #[test]
+    fn negotiation_unknown_marker_degrades_to_legacy() {
+        let req = TestRequest::default()
+            .insert_header((
+                header::UPGRADE,
+                header::HeaderValue::from_static("websocket"),
+            ))
+            .insert_header((
+                header::CONNECTION,
+                header::HeaderValue::from_static("upgrade"),
+            ))
+            .insert_header((
+                header::SEC_WEBSOCKET_VERSION,
+                header::HeaderValue::from_static("13"),
+            ))
+            .insert_header((
+                header::SEC_WEBSOCKET_KEY,
+                header::HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+            ))
+            .insert_header((
+                pipeline::PIPELINE_HEADER,
+                header::HeaderValue::from_static("99"),
+            ))
+            .to_http_request();
+
+        // The unknown marker degrades to Legacy regardless of the runtime default.
+        let negotiation = pipeline::negotiate(&req, None);
+        assert_eq!(negotiation.effective, Pipeline::Legacy);
+        assert!(negotiation.degraded);
+
+        let mut builder = HttpResponse::build(StatusCode::SWITCHING_PROTOCOLS);
+        pipeline::apply_response_header(&mut builder, &negotiation);
+        let resp = builder.finish();
+        assert_eq!(
+            resp.headers().get(pipeline::PIPELINE_HEADER),
+            Some(&header::HeaderValue::from_static("1"))
         );
     }
 }

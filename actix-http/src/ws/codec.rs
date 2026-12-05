@@ -110,6 +110,21 @@ impl Codec {
         self.flags.remove(Flags::SERVER);
         self
     }
+
+    /// Maximum payload size enforced per frame (and used as the default cumulative
+    /// reassembly limit by stateful sessions).
+    pub const fn max_frame_size(&self) -> usize {
+        self.max_size
+    }
+
+    /// Clear decoder-side fragmentation tracking after a terminal close or protocol error.
+    ///
+    /// This only resets the receive continuation flag; the encoder's outgoing
+    /// fragmentation state is untouched. It lets a session abandon a half-received
+    /// fragmented message without the codec rejecting the next frame as a duplicate start.
+    pub fn reset_decoder_fragmentation(&mut self) {
+        self.flags.remove(Flags::CONTINUATION);
+    }
 }
 
 impl Default for Codec {

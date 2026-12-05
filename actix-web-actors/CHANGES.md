@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Add a stateful WebSocket processing pipeline (new default) with explicit handshake/negotiation,
+  fragment reassembly and close state machines. Fragmented text/binary messages are now delivered
+  to the actor as a single complete `Message` exactly once; Ping/Pong/Close frames interleaved
+  between fragments are routed independently and never contaminate message content.
+- The close path now guarantees a single close code per session via a shared `CloseGate`: repeated
+  actor `close()` requests and duplicate close frames are suppressed, a peer close is echoed even
+  when the actor ignores `Message::Close`, and a close arriving before the final fragment discards
+  the partial message and releases its buffers.
+- Protocol errors are mapped to their RFC 6455 close codes (e.g. oversized messages → 1009 `Size`,
+  framing/UTF-8 violations → 1002 `Protocol`/1007 `Invalid`) with priority over an actor's
+  catch-all `1011 Error` close; actor/application close requests still use the actor's reason, so
+  the two failure classes no longer collapse into one result.
+- Add migration/coexistence controls: `ws::Pipeline::{Legacy, Stateful}`,
+  `WsResponseBuilder::pipeline()/stateful()/legacy()/max_message_size()`, the process-wide runtime
+  switch `ws::set_default_pipeline()`/`ws::default_pipeline()` (also honoring `ACTIX_WS_PIPELINE`),
+  and `Sec-WebSocket-Pipeline` handshake negotiation with explicit degradation to the legacy path
+  for unknown versions. The legacy frame-passthrough behavior remains available for rollback without
+  restart.
+- Release codec/decode/reassembly buffers on close, protocol error, transport error and stream
+  cancellation.
 - Minimum supported Rust version (MSRV) is now 1.89.
 
 ## 4.3.1 <!-- v4.3.1+deprecated -->

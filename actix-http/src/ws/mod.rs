@@ -17,11 +17,18 @@ mod frame;
 mod mask;
 mod proto;
 
+/// Explicit state machines for reassembly and close coordination.
+pub mod session;
+
 pub use self::{
     codec::{Codec, Frame, Item, Message},
     dispatcher::Dispatcher,
     frame::Parser,
     proto::{hash_key, CloseCode, CloseReason, OpCode},
+    session::{
+        close_reason_for_protocol_error, CloseGate, CloseSource, CloseState, FragmentAssembler,
+        FragmentKind, SessionPhase, WsSession,
+    },
 };
 
 /// WebSocket protocol errors.
@@ -80,6 +87,14 @@ pub enum ProtocolError {
     /// Unknown continuation fragment.
     #[display("Unknown continuation fragment: {}", _0)]
     ContinuationFragment(#[error(not(source))] OpCode),
+
+    /// A frame had one or more RSV bits set without a negotiated extension.
+    #[display("Received a frame with non-zero reserved bits")]
+    InvalidReservedBits,
+
+    /// Text payload is not valid UTF-8 (RFC 6455 §8.1).
+    #[display("Received text data that is not valid UTF-8")]
+    InvalidUtf8,
 
     /// I/O error.
     #[display("I/O error: {}", _0)]

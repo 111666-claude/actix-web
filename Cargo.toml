@@ -10,6 +10,7 @@ members = [
   "actix-test",
   "actix-web-codegen",
   "actix-web",
+  "actix-web-actors",
   "awc",
 ]
 

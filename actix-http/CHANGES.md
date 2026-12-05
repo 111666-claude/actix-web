@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Add `ws::session` with explicit state machines for WebSocket fragmentation reassembly
+  (`FragmentAssembler`), close coordination (`CloseGate`/`CloseState`/`CloseSource`), session
+  phase (`SessionPhase`/`WsSession`) and protocol-error-to-close-code mapping
+  (`close_reason_for_protocol_error`). These support exactly-once delivery of reassembled
+  messages, interleaved control frames that never touch content, cumulative size limits and
+  single-close semantics.
+- Add `ProtocolError::InvalidReservedBits` and `ProtocolError::InvalidUtf8` variants; reserved
+  RSV bits and invalid text UTF-8 now report precise errors instead of a generic `Io` error.
+- Add `Codec::max_frame_size()` getter and `Codec::reset_decoder_fragmentation()` for stateful
+  session teardown.
+
 ## 3.22.3
 
 - Fix `tokio-util` version requirement.

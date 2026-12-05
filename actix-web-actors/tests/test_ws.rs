@@ -108,7 +108,10 @@ async fn builder_with_frame_size_exceeded() {
         ws::Frame::Close(Some(reason)) => reason,
         _ => panic!("Close frame expected"),
     };
-    assert_eq!(close_reason.code, ws::CloseCode::Error);
+    // A protocol size violation is now mapped to RFC 6455 status 1009 (Message Too Big)
+    // by the stateful close gate, rather than being collapsed into the actor's generic
+    // 1011 Internal Error catch-all. The legacy pipeline keeps the old 1011 mapping.
+    assert_eq!(close_reason.code, ws::CloseCode::Size);
 }
 
 #[tokio::test(flavor = "local")]

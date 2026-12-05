@@ -1,4 +1,4 @@
-use std::{cmp::min, io, str};
+use std::{cmp::min, str};
 
 use bytes::{Buf, BufMut, BytesMut};
 
@@ -80,11 +80,7 @@ impl Parser {
 
         // RSV1, RSV2, and RSV3 must be zero unless a negotiated extension defines them.
         if first & RSV_MASK != 0 {
-            // TODO(semver-major): use InvalidReservedBits
-            return Err(ProtocolError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Received a frame with non-zero reserved bits",
-            )));
+            return Err(ProtocolError::InvalidReservedBits);
         }
 
         // check masking
