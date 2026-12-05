@@ -141,7 +141,7 @@ pub use crate::{
     route::Route,
     scope::Scope,
     server::HttpServer,
-    types::Either,
+    types::{Either, FormJson, FormJsonConfig, FormJsonError, ValidatedFormJson},
 };
 
 macro_rules! codegen_reexport {

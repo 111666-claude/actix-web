@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add the atomic mixed form/JSON extraction API in `actix_web::web`: `FormJson<T>` (with `AtomicFormJson`/`MixedFormJson` aliases), `ValidatedFormJson<T>` and the `FormJsonBody<T>` future. Reading, size limiting, media-type dispatch, path-tracked decoding and optional [`AtomicValidate`] validation now run as one atomic step into a fresh value; failures return a structured `FormJsonError` carrying a stable canonical field path (and a JSON `path`/`fields` response), while the `extract_into`/`extract_validated_into` helpers commit into an existing target only after full success. The payload stream is taken once and released (with parsing stopped) on cancellation or limit overflow. The existing `Form`, `Json`, `Either` extractors and their error categories are unchanged.
+
 ## 4.21.0
 
 - Add the `cookies-0_18` crate feature, disabled by default.

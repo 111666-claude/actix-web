@@ -21,7 +21,7 @@ mod response_error;
 
 pub(crate) use self::macros::{downcast_dyn, downcast_get_type_id};
 pub use self::{error::Error, internal::*, response_error::ResponseError};
-pub use crate::types::EitherExtractError;
+pub use crate::types::{EitherExtractError, FormJsonError, FormJsonErrorKind};
 
 /// A convenience [`Result`](std::result::Result) for Actix Web operations.
 ///
