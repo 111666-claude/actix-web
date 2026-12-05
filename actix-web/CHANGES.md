@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `router` module with `Router`, `RouteSet`, `RouterHandle`, `RouterInfo`, `PublishOutcome`, `PublishError`, and `RouteConflict` types for atomically replacing a complete routing table while the server is running. A publication validates paths, methods, guards and service factories first and only swaps the table on success, preserving the previous generation (and its `404`/`405`, trailing-slash and default-service behavior) on failure. Re-publishing an identical definition is an idempotent no-op, and each request is pinned to the generation it entered.
+
 ## 4.21.0
 
 - Add the `cookies-0_18` crate feature, disabled by default.

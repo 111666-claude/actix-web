@@ -115,6 +115,7 @@ mod request_data;
 mod resource;
 mod response;
 mod rmap;
+pub mod router;
 mod route;
 pub mod rt;
 mod scope;
