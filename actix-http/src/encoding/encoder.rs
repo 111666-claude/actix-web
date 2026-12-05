@@ -44,6 +44,10 @@ pin_project! {
         fut: Option<JoinHandle<Result<ContentEncoder, io::Error>>>,
         needs_flush: bool,
         eof: bool,
+        // When set, [`MessageBody::size`] reports this hint instead of deriving it from the
+        // wrapped body/encoder. Used for HEAD responses, which commit the same framing headers
+        // as the equivalent GET but never poll the source body.
+        size_override: Option<BodySize>,
     }
 }
 
@@ -57,6 +61,7 @@ impl<B: MessageBody> Encoder<B> {
             fut: None,
             needs_flush: false,
             eof: true,
+            size_override: None,
         }
     }
 
@@ -67,7 +72,82 @@ impl<B: MessageBody> Encoder<B> {
             fut: None,
             needs_flush: false,
             eof: true,
+            size_override: None,
         }
+    }
+
+    /// Build an adapter for a `HEAD` response.
+    ///
+    /// The source body is not retained and therefore never polled or compressed; the adapter
+    /// reports `size` so the protocol encoder emits the same framing headers as the matching
+    /// `GET` response. `poll_next` always reports EOF immediately.
+    pub fn head_empty(size: BodySize) -> Self {
+        Encoder {
+            body: EncoderBody::None {
+                body: body::None::new(),
+            },
+            encoder: None,
+            fut: None,
+            needs_flush: false,
+            eof: true,
+            size_override: Some(size),
+        }
+    }
+
+    /// Wrap `body` without applying a content encoding.
+    ///
+    /// The encoding decision and any head updates are owned by the caller (the compression
+    /// middleware); this adapter only forwards chunks and maps body errors.
+    pub fn passthrough(body: B) -> Self {
+        let body = match body.try_into_bytes() {
+            Ok(body) => EncoderBody::Full { body },
+            Err(body) => EncoderBody::Stream { body },
+        };
+
+        Encoder {
+            body,
+            encoder: None,
+            fut: None,
+            needs_flush: false,
+            eof: false,
+            size_override: None,
+        }
+    }
+
+    /// Wrap `body` and compress it with `encoding`.
+    ///
+    /// The caller must commit the `Content-Encoding`/framing headers only after confirming
+    /// [`Encoder::is_encoding`] returns `true`. If the codec's feature is disabled or its
+    /// initialization fails, the adapter transparently passes the body through.
+    pub fn compress(encoding: ContentEncoding, body: B) -> Self {
+        let body = match body.try_into_bytes() {
+            Ok(body) => EncoderBody::Full { body },
+            Err(body) => EncoderBody::Stream { body },
+        };
+
+        match ContentEncoder::select(encoding) {
+            Some(encoder) => Encoder {
+                body,
+                encoder: Some(encoder),
+                fut: None,
+                needs_flush: false,
+                eof: false,
+                size_override: None,
+            },
+            None => Encoder {
+                body,
+                encoder: None,
+                fut: None,
+                needs_flush: false,
+                eof: false,
+                size_override: None,
+            },
+        }
+    }
+
+    /// Returns `true` when this adapter will actually compress chunks.
+    pub fn is_encoding(&self) -> bool {
+        self.encoder.is_some()
     }
 
     /// Constructs a response body encoder and updates the response head if compression is enabled.
@@ -113,6 +193,7 @@ impl<B: MessageBody> Encoder<B> {
                     fut: None,
                     needs_flush: false,
                     eof: false,
+                    size_override: None,
                 };
             }
         }
@@ -123,6 +204,7 @@ impl<B: MessageBody> Encoder<B> {
             fut: None,
             needs_flush: false,
             eof: false,
+            size_override: None,
         }
     }
 }
@@ -189,6 +271,10 @@ where
 
     #[inline]
     fn size(&self) -> BodySize {
+        if let Some(size) = self.size_override {
+            return size;
+        }
+
         if self.encoder.is_some() {
             BodySize::Stream
         } else {

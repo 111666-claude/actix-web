@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix `middleware::Compress` encoding decisions being made in multiple places: the negotiated encoding, content-type predicate, method, status, body size, and pre-existing `Content-Encoding` are now resolved into a single committed decision before the response head is sent. Compressed stream errors after the first chunk propagate and tear down the connection instead of leaving framing unresolved; `HEAD` and body-forbidding statuses such as `204` no longer poll or compress the source body; stale `Content-Length` headers are removed when compression switches to stream framing. Small responses, cache/validator headers, `Vary`, and `Accept-Encoding` negotiation remain compatible.
+
 ## 4.21.0
 
 - Add the `cookies-0_18` crate feature, disabled by default.

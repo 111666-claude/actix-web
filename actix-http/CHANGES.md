@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `Encoder::{compress, passthrough, head_empty, is_encoding}` constructors/accessor so the `Compress` middleware can commit a single encoding decision and serve `HEAD` responses without polling the source body. `Encoder::response` behavior is unchanged.
+
 ## 3.22.3
 
 - Fix `tokio-util` version requirement.

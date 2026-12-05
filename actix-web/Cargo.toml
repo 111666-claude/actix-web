@@ -204,6 +204,10 @@ required-features = ["compress-brotli", "compress-gzip", "compress-zstd", "cooki
 name = "compression"
 required-features = ["compress-brotli", "compress-gzip", "compress-zstd"]
 
+[[test]]
+name = "compress_uid1173"
+required-features = ["compress-gzip"]
+
 [[example]]
 name = "basic"
 required-features = ["compress-gzip"]

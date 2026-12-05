@@ -7,7 +7,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use actix_http::encoding::Encoder;
+use actix_http::{encoding::Encoder, ResponseHead};
 use actix_service::{Service, Transform};
 #[expect(deprecated, reason = "preserve the public ready future type")]
 use actix_utils::future::{ready, Either, Ready};
@@ -17,10 +17,10 @@ use once_cell::sync::Lazy;
 use pin_project_lite::pin_project;
 
 use crate::{
-    body::{EitherBody, MessageBody},
+    body::{BodySize, EitherBody, MessageBody},
     http::{
         header::{self, AcceptEncoding, ContentEncoding, Encoding, HeaderValue},
-        StatusCode,
+        Method, StatusCode,
     },
     service::{ServiceRequest, ServiceResponse},
     Error, HttpMessage, HttpResponse,
@@ -113,7 +113,9 @@ where
 
     #[allow(clippy::borrow_interior_mutable_const)]
     fn call(&self, req: ServiceRequest) -> Self::Future {
-        // negotiate content-encoding
+        // Negotiate content-encoding once, from the request headers. The method is carried into
+        // the response decision so HEAD responses commit the same headers without producing a body.
+        let is_head = req.method() == Method::HEAD;
         let accept_encoding = req.get_header::<AcceptEncoding>();
 
         let accept_encoding = match accept_encoding {
@@ -121,6 +123,7 @@ where
             None => {
                 return Either::left(CompressResponse {
                     encoding: Encoding::identity(),
+                    is_head,
                     fut: self.service.call(req),
                     _phantom: PhantomData,
                 })
@@ -149,6 +152,7 @@ where
             Some(encoding) => Either::left(CompressResponse {
                 fut: self.service.call(req),
                 encoding,
+                is_head,
                 _phantom: PhantomData,
             }),
         }
@@ -163,6 +167,7 @@ pin_project! {
         #[pin]
         fut: S::Future,
         encoding: Encoding,
+        is_head: bool,
         _phantom: PhantomData<B>,
     }
 }
@@ -179,44 +184,176 @@ where
 
         match ready!(this.fut.poll(cx)) {
             Ok(resp) => {
-                let enc = match this.encoding {
+                // The negotiated coding is fixed by `call`; resolve it once here. Unknown codings
+                // never reach this point because negotiation only returns supported encodings.
+                let negotiated = match this.encoding {
                     Encoding::Known(enc) => *enc,
                     Encoding::Unknown(enc) => {
                         unimplemented!("encoding '{enc}' should not be here");
                     }
                 };
+                let is_head = *this.is_head;
 
                 Poll::Ready(Ok(resp.map_body(move |head, body| {
-                    let content_type = head.headers.get(header::CONTENT_TYPE);
+                    // The encoding decision is represented by a single value and committed to the
+                    // head exactly once, before any body byte is produced. It is never revisited
+                    // while the body streams and the status code is never rewritten after commit.
+                    let body_size = body.size();
 
-                    fn default_compress_predicate(content_type: Option<&HeaderValue>) -> bool {
-                        match content_type {
-                            None => true,
-                            Some(hdr) => {
-                                match hdr.to_str().ok().and_then(|hdr| hdr.parse::<Mime>().ok()) {
-                                    Some(mime) if mime.type_() == mime::IMAGE => {
-                                        matches!(mime.subtype(), mime::SVG)
-                                    }
-                                    Some(mime) if mime.type_() == mime::VIDEO => false,
-                                    _ => true,
-                                }
+                    match EncodingDecision::evaluate(negotiated, is_head, head, body_size) {
+                        EncodingDecision::Encode(encoding) => {
+                            let encoder = Encoder::compress(encoding, body);
+
+                            // Commit the head only when the adapter actually owns a codec. Codec
+                            // selection cannot fail for a negotiated coding, but keep the head and
+                            // body consistent if a codec is unavailable.
+                            if encoder.is_encoding() {
+                                commit_encoding_head(encoding, head);
                             }
+
+                            EitherBody::left(encoder)
+                        }
+
+                        EncodingDecision::HeadEncoded(encoding) => {
+                            // A HEAD response carries the same encoding headers as GET but must
+                            // not generate a body: the source stream is dropped unpolled and the
+                            // empty adapter reports stream framing for the committed headers.
+                            commit_encoding_head(encoding, head);
+                            EitherBody::left(Encoder::head_empty(BodySize::Stream))
+                        }
+
+                        EncodingDecision::HeadPassthrough(size) => {
+                            // HEAD for an unencoded/pre-encoded representation: preserve the size
+                            // framing the GET response would have reported and send no body.
+                            EitherBody::left(Encoder::head_empty(size))
+                        }
+
+                        EncodingDecision::Passthrough => {
+                            EitherBody::left(Encoder::passthrough(body))
+                        }
+
+                        EncodingDecision::Empty => {
+                            // Empty representation or a status that forbids a body (e.g. 204):
+                            // drop the source body and produce no bytes and no encoding header.
+                            EitherBody::left(Encoder::head_empty(BodySize::Sized(0)))
                         }
                     }
-
-                    let enc = if default_compress_predicate(content_type) {
-                        enc
-                    } else {
-                        ContentEncoding::Identity
-                    };
-
-                    EitherBody::left(Encoder::response(enc, head, body))
                 })))
             }
 
             Err(err) => Poll::Ready(Err(err)),
         }
     }
+}
+
+/// The single, committed outcome of content-encoding negotiation for one response.
+///
+/// A decision is computed once, after the downstream service returns a response and before the
+/// response head is encoded or the body is polled. Every branch maps to exactly one head commit
+/// strategy and one body adapter, so the encoding choice cannot be applied twice or changed after
+/// the first byte is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncodingDecision {
+    /// Compress the body with `encoding`; commit `Content-Encoding`/`Vary` and stream framing.
+    Encode(ContentEncoding),
+
+    /// `HEAD` of a compressible representation: commit the same headers as [`Self::Encode`] but
+    /// produce no body.
+    HeadEncoded(ContentEncoding),
+
+    /// `HEAD` of an unencoded or already-encoded representation; report the original `size`
+    /// framing while producing no body.
+    HeadPassthrough(BodySize),
+
+    /// Forward the body unchanged; compression headers are not added.
+    Passthrough,
+
+    /// No body is produced (empty representation or a body-forbidding status such as 204).
+    Empty,
+}
+
+impl EncodingDecision {
+    /// Evaluate the unique encoding decision from the negotiated coding, request method, response
+    /// head, and the source body's size hint.
+    fn evaluate(
+        negotiated: ContentEncoding,
+        is_head: bool,
+        head: &ResponseHead,
+        body_size: BodySize,
+    ) -> Self {
+        // 204 No Content never carries a body, regardless of what a handler attached.
+        if head.status == StatusCode::NO_CONTENT {
+            return Self::Empty;
+        }
+
+        // Empty representations have nothing to compress and must not advertise an encoding.
+        if matches!(body_size, BodySize::None | BodySize::Sized(0)) {
+            return Self::Empty;
+        }
+
+        // A representation that already declares a content coding is pre-encoded (for example a
+        // gzip file on disk); pass it through without double-compressing or altering its headers.
+        if head.headers().contains_key(header::CONTENT_ENCODING) {
+            return if is_head {
+                Self::HeadPassthrough(body_size)
+            } else {
+                Self::Passthrough
+            };
+        }
+
+        // 206 Partial Content carries a byte range of the original representation and must not
+        // be compressed. 101 Switching Protocols upgrades the connection and is forwarded as-is.
+        // Identity negotiation and the content-type predicate likewise exempt the response.
+        let exempt = head.status == StatusCode::PARTIAL_CONTENT
+            || head.status == StatusCode::SWITCHING_PROTOCOLS
+            || negotiated == ContentEncoding::Identity
+            || !compress_predicate(head.headers().get(header::CONTENT_TYPE));
+
+        if exempt {
+            return if is_head {
+                Self::HeadPassthrough(body_size)
+            } else {
+                Self::Passthrough
+            };
+        }
+
+        // The representation is compressible with the negotiated coding. Commit it once; HEAD
+        // keeps the headers but skips body generation.
+        if is_head {
+            Self::HeadEncoded(negotiated)
+        } else {
+            Self::Encode(negotiated)
+        }
+    }
+}
+
+/// Content-type policy for automatic compression.
+///
+/// Mirrors the historical predicate: missing content types and SVG images are compressed, other
+/// images and videos are not, and everything else is compressed.
+fn compress_predicate(content_type: Option<&HeaderValue>) -> bool {
+    match content_type {
+        None => true,
+        Some(hdr) => match hdr.to_str().ok().and_then(|hdr| hdr.parse::<Mime>().ok()) {
+            Some(mime) if mime.type_() == mime::IMAGE => matches!(mime.subtype(), mime::SVG),
+            Some(mime) if mime.type_() == mime::VIDEO => false,
+            _ => true,
+        },
+    }
+}
+
+/// Commit the chosen encoding to the response head exactly once.
+///
+/// Inserts `Content-Encoding`, appends `accept-encoding` to `Vary` (preserving any existing
+/// values), removes a stale `Content-Length` that described the uncompressed representation, and
+/// switches the head to stream/chunked framing because the encoded length is not known up front.
+fn commit_encoding_head(encoding: ContentEncoding, head: &mut ResponseHead) {
+    head.headers_mut()
+        .insert(header::CONTENT_ENCODING, encoding.to_header_value());
+    head.headers_mut()
+        .append(header::VARY, HeaderValue::from_static("accept-encoding"));
+    head.headers_mut().remove(header::CONTENT_LENGTH);
+    head.no_chunking(false);
 }
 
 static SUPPORTED_ENCODINGS_STRING: Lazy<String> = Lazy::new(|| {
@@ -499,5 +636,176 @@ mod tests_brotli {
         assert_eq!(res.status(), StatusCode::OK);
         assert!(!res.headers().contains_key(header::CONTENT_ENCODING));
         assert!(test::read_body(res).await.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    fn head(
+        status: StatusCode,
+        content_encoding: Option<&'static str>,
+        content_type: Option<&'static str>,
+    ) -> ResponseHead {
+        let mut head = ResponseHead::new(status);
+        if let Some(enc) = content_encoding {
+            head.headers_mut()
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+        }
+        if let Some(ct) = content_type {
+            head.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+        }
+        head
+    }
+
+    #[test]
+    fn empty_and_no_content_never_encode() {
+        let gzip = ContentEncoding::Gzip;
+
+        for size in [BodySize::None, BodySize::Sized(0)] {
+            let h = head(StatusCode::OK, None, Some("text/plain"));
+            assert_eq!(
+                EncodingDecision::evaluate(gzip, false, &h, size),
+                EncodingDecision::Empty
+            );
+            assert_eq!(
+                EncodingDecision::evaluate(gzip, true, &h, size),
+                EncodingDecision::Empty
+            );
+        }
+
+        // 204 wins even if a handler attached a non-empty body.
+        let h = head(StatusCode::NO_CONTENT, None, None);
+        assert_eq!(
+            EncodingDecision::evaluate(gzip, false, &h, BodySize::Stream),
+            EncodingDecision::Empty
+        );
+        assert_eq!(
+            EncodingDecision::evaluate(gzip, true, &h, BodySize::Stream),
+            EncodingDecision::Empty
+        );
+    }
+
+    #[test]
+    fn pre_encoded_and_partial_content_pass_through() {
+        let gzip = ContentEncoding::Gzip;
+
+        let h = head(StatusCode::OK, Some("gzip"), Some("text/plain"));
+        assert_eq!(
+            EncodingDecision::evaluate(gzip, false, &h, BodySize::Sized(29)),
+            EncodingDecision::Passthrough
+        );
+        assert_eq!(
+            EncodingDecision::evaluate(gzip, true, &h, BodySize::Sized(29)),
+            EncodingDecision::HeadPassthrough(BodySize::Sized(29))
+        );
+
+        let h = head(StatusCode::PARTIAL_CONTENT, None, Some("text/plain"));
+        assert_eq!(
+            EncodingDecision::evaluate(gzip, false, &h, BodySize::Stream),
+            EncodingDecision::Passthrough
+        );
+        assert_eq!(
+            EncodingDecision::evaluate(gzip, true, &h, BodySize::Stream),
+            EncodingDecision::HeadPassthrough(BodySize::Stream)
+        );
+
+        let h = head(StatusCode::SWITCHING_PROTOCOLS, None, None);
+        assert_eq!(
+            EncodingDecision::evaluate(gzip, false, &h, BodySize::Stream),
+            EncodingDecision::Passthrough
+        );
+    }
+
+    #[test]
+    fn identity_and_predicate_exemptions_pass_through() {
+        let h = head(StatusCode::OK, None, Some("text/html"));
+        assert_eq!(
+            EncodingDecision::evaluate(ContentEncoding::Identity, false, &h, BodySize::Stream),
+            EncodingDecision::Passthrough
+        );
+
+        for ct in ["image/jpeg", "image/png", "video/mp4"] {
+            let h = head(StatusCode::OK, None, Some(ct));
+            assert_eq!(
+                EncodingDecision::evaluate(ContentEncoding::Gzip, false, &h, BodySize::Stream),
+                EncodingDecision::Passthrough,
+                "{ct} should not be compressed"
+            );
+            assert_eq!(
+                EncodingDecision::evaluate(ContentEncoding::Gzip, true, &h, BodySize::Stream),
+                EncodingDecision::HeadPassthrough(BodySize::Stream),
+                "{ct} HEAD should pass through"
+            );
+        }
+    }
+
+    #[test]
+    fn compressible_get_encodes_and_head_commits_without_body() {
+        let gzip = ContentEncoding::Gzip;
+
+        for ct in [
+            None,
+            Some("text/plain"),
+            Some("text/html; charset=utf-8"),
+            Some("image/svg+xml"),
+        ] {
+            let h = head(StatusCode::OK, None, ct);
+            assert_eq!(
+                EncodingDecision::evaluate(gzip, false, &h, BodySize::Stream),
+                EncodingDecision::Encode(gzip),
+                "ct={ct:?}"
+            );
+            assert_eq!(
+                EncodingDecision::evaluate(gzip, true, &h, BodySize::Stream),
+                EncodingDecision::HeadEncoded(gzip),
+                "ct={ct:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn predicate_matches_legacy_policy() {
+        assert!(compress_predicate(None));
+        assert!(compress_predicate(Some(&HeaderValue::from_static(
+            "text/html"
+        ))));
+        assert!(compress_predicate(Some(&HeaderValue::from_static(
+            "image/svg+xml"
+        ))));
+        assert!(!compress_predicate(Some(&HeaderValue::from_static(
+            "image/jpeg"
+        ))));
+        assert!(!compress_predicate(Some(&HeaderValue::from_static(
+            "video/mp4"
+        ))));
+        // Unparseable content types fall back to compressing.
+        assert!(compress_predicate(Some(&HeaderValue::from_static(
+            "not a mime"
+        ))));
+    }
+
+    #[test]
+    fn commit_encoding_head_sets_headers_and_clears_stale_length() {
+        let mut h = head(StatusCode::OK, None, Some("text/plain"));
+        h.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("1234"));
+        h.headers_mut()
+            .append(header::VARY, HeaderValue::from_static("x-test"));
+
+        commit_encoding_head(ContentEncoding::Gzip, &mut h);
+
+        assert_eq!(
+            h.headers().get(header::CONTENT_ENCODING),
+            Some(&HeaderValue::from_static("gzip"))
+        );
+        assert!(!h.headers().contains_key(header::CONTENT_LENGTH));
+        let vary: Vec<_> = h.headers().get_all(header::VARY).collect();
+        assert_eq!(vary.len(), 2);
+        assert!(vary.contains(&&HeaderValue::from_static("x-test")));
+        assert!(vary.contains(&&HeaderValue::from_static("accept-encoding")));
+        assert!(h.chunked(), "stream framing flag must be enabled");
     }
 }
