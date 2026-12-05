@@ -7,6 +7,7 @@ members = [
   "actix-multipart",
   "actix-multipart-derive",
   "actix-router",
+  "actix-server",
   "actix-test",
   "actix-web-codegen",
   "actix-web",
@@ -36,6 +37,7 @@ actix-http-test = { path = "actix-http-test" }
 actix-multipart = { path = "actix-multipart" }
 actix-multipart-derive = { path = "actix-multipart-derive" }
 actix-router = { path = "actix-router" }
+actix-server = { path = "actix-server" }
 actix-test = { path = "actix-test" }
 actix-web = { path = "actix-web" }
 actix-web-codegen = { path = "actix-web-codegen" }
